@@ -6,6 +6,7 @@ import html
 from collections.abc import (
     AsyncIterable,  # noqa: F401  # pyright: ignore[reportUnusedImport]
     Iterator,
+    Mapping,
     Sequence,
 )
 from contextlib import suppress
@@ -47,7 +48,9 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
-from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
+from pydantic_ai.models._unwrap import unwrap_model
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._usage import request_step_usage_limits
@@ -474,7 +477,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             return await model_request(
                 conversation.model,
                 messages,
-                model_settings=_text_settings(settings, self.model_settings, parameters),
+                model_settings=_text_settings(conversation.model, settings, self.model_settings, parameters),
                 model_request_parameters=parameters,
                 instrument=False,
             )
@@ -494,13 +497,20 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         model = cast(Model, ctx.model)  # The serving model passed to this operation is always a language model.
         # A plain dict carries provider-specific settings through durable argument validation.
         # Apply the capability's own overrides here so they needn't travel in the operation arguments.
-        request_settings = _text_settings(cast(ModelSettings | None, settings), self.model_settings, parameters)
+        resolved = None
         if ctx._in_durable_unit:  # pyright: ignore[reportPrivateUsage]
             if ctx.root_capability is not None:  # pragma: no branch
                 model = ctx.root_capability.get_wrapper_model(model) or model
-            request_settings = merge_request_settings(request_settings, await resolve_request_settings(ctx, model))
+            resolved = await resolve_request_settings(ctx, model)
+        request_settings = _text_settings(
+            model, cast(ModelSettings | None, settings), self.model_settings, parameters, resolved
+        )
         async with model_request_stream(
-            model, messages, model_settings=request_settings, model_request_parameters=parameters, instrument=False
+            model,
+            messages,
+            model_settings=merge_request_settings(request_settings, resolved),
+            model_request_parameters=parameters,
+            instrument=False,
         ) as stream:
             await consume_event_stream(run_context=ctx, stream=stream, handler=self.event_stream_handler)
         return stream.get()
@@ -565,23 +575,43 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
     return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
 
 
+def _has_provider_tools(model: Model, settings: ModelSettings | None) -> bool:
+    """Adapters can add hosted tools from settings after the harness sees the tool declarations."""
+    model = unwrap_model(model)
+    if isinstance(model, FallbackModel):
+        # A single tool choice must cover every candidate, each with its own defaults.
+        return any(_has_provider_tools(candidate, settings) for candidate in model.models)
+    effective = merge_model_settings(model.settings, settings) or {}
+    body = effective.get('extra_body')
+    # OpenAI Responses and Google Interactions both accept provider-specific native tool lists.
+    return (isinstance(body, Mapping) and 'tools' in body) or any(
+        name.endswith('_native_tools') and value for name, value in effective.items()
+    )
+
+
 def _text_settings(
-    base: ModelSettings | None, overrides: ModelSettings | None, parameters: ModelRequestParameters
+    model: Model,
+    base: ModelSettings | None,
+    overrides: ModelSettings | None,
+    parameters: ModelRequestParameters,
+    resolved: ModelSettings | None = None,
 ) -> ModelSettings | None:
     """Apply the record overrides, then relax a forced tool call to allow text, keeping the tools."""
     if overrides is not None and 'max_tokens' not in overrides:
         overrides = {**overrides, 'max_tokens': _DEFAULT_RECORD_TOKENS}
+    settings = merge_request_settings(base, overrides) if overrides else base
     if (
         overrides
         and overrides.get('tool_choice') == 'none'
         and parameters.function_tools
         and not parameters.native_tools
+        and not _has_provider_tools(model, merge_model_settings(settings, resolved))
     ):
         # The direct request has no tool dispatch loop. Keep the serving declarations and choice on the wire:
         # changing either can invalidate the prefix. Hosted tools can run before we see a call, so need provider enforcement.
         overrides = overrides.copy()
         del overrides['tool_choice']
-    settings = merge_request_settings(base, overrides) if overrides else base
+        settings = merge_request_settings(base, overrides)
     choice = settings.get('tool_choice') if settings else None
     if choice == 'required':
         relaxed: ToolChoice = 'auto'

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -62,11 +63,11 @@ with try_import() as anthropic_installed:
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 with try_import() as openai_installed:
-    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText, ResponseTextDeltaEvent
 
-    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
-    from tests.models.mock_openai import response_message
+    from tests.models.mock_openai import response_message, response_stream
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
@@ -458,32 +459,63 @@ class TestInContextCompaction:
         assert result.usage.output_tokens == 61
 
     @pytest.mark.skipif(not openai_installed(), reason='openai not installed')
-    @pytest.mark.parametrize('with_function', [False, True])
+    @pytest.mark.parametrize('streaming', [False, True])
+    @pytest.mark.parametrize('source', ['native', 'mixed', 'run', 'model', 'fallback', 'extra_body', 'record'])
     async def test_settings_only_on_the_record(
-        self, allow_model_requests: None, request_capture: RequestCapture, with_function: bool
+        self, allow_model_requests: None, request_capture: RequestCapture, source: str, streaming: bool
     ):
         replies = iter(['<summary>Booked</summary>', 'done'])
 
         def reply(request: httpx2.Request) -> httpx2.Response:
+            text = next(replies)
+            if json.loads(request.content).get('stream'):
+                delta = ResponseTextDeltaEvent(
+                    type='response.output_text.delta',
+                    delta=text,
+                    item_id='msg_1',
+                    output_index=0,
+                    content_index=0,
+                    logprobs=[],
+                    sequence_number=1,
+                )
+                content = ''.join(f'data: {event.model_dump_json()}\n\n' for event in response_stream([delta]))
+                return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
             message = ResponseOutputMessage(
                 id='msg_1',
                 role='assistant',
                 status='completed',
                 type='message',
-                content=[ResponseOutputText(text=next(replies), type='output_text', annotations=[])],
+                content=[ResponseOutputText(text=text, type='output_text', annotations=[])],
             )
             return httpx2.Response(
                 200, content=response_message([message]).model_dump_json(), headers={'content-type': 'application/json'}
             )
 
         async with request_capture.http_client(transport=httpx2.MockTransport(reply)) as client:
-            model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test', http_client=client))
+            # Provider settings can add hosted tools after the harness sees the request parameters.
+            settings = OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}])
+            run_settings = OpenAIResponsesModelSettings(timeout=30, max_tokens=500, tool_choice='auto')
+            record_settings = OpenAIResponsesModelSettings(tool_choice='none', timeout=120, max_tokens=3000)
+            if source == 'run':
+                run_settings.update(settings)
+            elif source == 'record':
+                record_settings.update(settings)
+            elif source == 'extra_body':
+                run_settings['extra_body'] = {'tools': [{'type': 'web_search'}]}
+            model = OpenAIResponsesModel(
+                'gpt-5.2',
+                provider=OpenAIProvider(api_key='test', http_client=client),
+                settings=settings if source in ('model', 'fallback') else None,
+            )
             agent = Agent(
-                model,
-                tools=[search] if with_function else [],
+                FallbackModel(model) if source == 'fallback' else model,
+                tools=[] if source == 'native' else [search],
                 capabilities=[
-                    NativeTool(WebSearchTool()),
-                    InContextCompaction(model_settings=ModelSettings(tool_choice='none', timeout=120, max_tokens=3000)),
+                    *([NativeTool(WebSearchTool())] if source in ('native', 'mixed') else []),
+                    InContextCompaction(
+                        model_settings=record_settings,
+                        event_stream_handler=drain_summary_events if streaming else None,
+                    ),
                 ],
             )
             result = await agent.run(
@@ -493,14 +525,19 @@ class TestInContextCompaction:
                     ModelResponse(parts=[TextPart('Booked')]),
                 ],
                 compact=True,
-                model_settings=ModelSettings(timeout=30, max_tokens=500, tool_choice='auto'),
+                model_settings=run_settings,
             )
         assert result.output == 'done'
         record, answer = (request_capture.body('/responses', index) for index in range(2))
-        assert record['tools'] == answer['tools']
+        assert (record['stream'], answer['stream']) == (streaming, False)
         tools = record['tools']
-        assert isinstance(tools, list) and {'type': 'web_search', 'search_context_size': 'medium'} in tools
-        assert len(tools) == (2 if with_function else 1)
+        assert isinstance(tools, list)
+        if source == 'record':
+            assert tools[1:] == answer['tools']
+        else:
+            assert tools == answer['tools']
+        assert any(isinstance(tool, dict) and tool.get('type') == 'web_search' for tool in tools)
+        assert len(tools) == (1 if source in ('native', 'extra_body') else 2)
         assert (record['tool_choice'], answer['tool_choice']) == ('none', 'auto')
         assert (record['max_output_tokens'], answer['max_output_tokens']) == (3000, 500)
         assert [ext['timeout'] for ext in request_capture.extensions] == [
